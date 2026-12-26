@@ -5,6 +5,8 @@ if __name__ == "__main__":
 
     gpu_slot = acquire()
 import argparse
+import background
+import elevation_loss
 import sys
 import json
 import time
@@ -70,8 +72,19 @@ class Data:
         self.mid = (self.lo + self.hi) / 2
         self.rad = float((self.hi - self.mid).norm())
         self.cache = {}
+        self.trace = None
 
-    def image(self, i):
+    def log_frames(self, role, indices):
+        split = "train" if role in ("init", "native_manifest") else role
+        if not set(indices).issubset(self.ids[split]):
+            raise ValueError(f"Unexpected {role} camera")
+        if self.trace:
+            with self.trace.open("a", encoding="utf8") as log:
+                log.write(json.dumps([role, [self.frames[i]["id"] for i in indices]]) + "\n")
+
+    def image(self, i, role=None):
+        if self.trace and (role is None or i not in self.ids[role]):
+            raise ValueError(f"Wrong split for {i} in {role}")
         if i not in self.cache:
             self.cache[i] = tuple(
                 tensor(
@@ -84,6 +97,8 @@ class Data:
                 / 255
                 for key in ["file", "mask"]
             )
+            if role:
+                self.log_frames(role, [i])
         return self.cache[i]
 
 
@@ -126,17 +141,17 @@ class Field:
         near, far = sphere_clip(o, d, D.mid, D.rad, D.m["near"], D.m["far"])
         return o, d, near, far
 
-    def call(self, o, d, n, f, fit):
+    def call(self, o, d, n, f, fit, bg=(1., 1., 1.)):
         self.models[0].origin = o[0]
         return render_rays(
-            self.models[0], o, d, n, f, 32, 16, fit, model_fine=self.models[-1]
+            self.models[0], o, d, n, f, 32, 16, fit, bg=bg, model_fine=self.models[-1]
         )
 
     def train(self, i, k):
         D = self.D
         for g, r in zip(self.opt.param_groups, self.rates):
             g["lr"] = r * 0.1 ** ((k - 1) / self.a.steps)
-        gt, mask = D.image(i)
+        gt, mask = D.image(i, "train")
         fg = t.where(mask.flatten() > 0.5)[0]
         n = self.a.batch // 2
         ix = t.cat(
@@ -146,10 +161,23 @@ class Field:
             ]
         )
         gt = gt.view(-1, 3)[ix]
-        pred = self.call(*self.rays(D.C[i], ix), True)
-        loss = (pred["rgb"] - gt).square().mean()
+        bg = (1., 1., 1.)
+        if getattr(self.a, "random_bg", False):
+            bg = gt.new_tensor(background.color(self.a.seed, k))
+            gt = background.compose(gt, mask.flatten()[ix], bg)
+        pred = self.call(*self.rays(D.C[i], ix), True, bg)
+        weights = None
+        if hasattr(self.a, "row_bias"):
+            rows = ix // D.w
+            weights = elevation_loss.training_weights(self.a, rows, D.h)[:, None]
+
+        def rgb_loss(rgb):
+            error = (rgb - gt).square()
+            return error.mean() if weights is None else (weights * error).mean()
+
+        loss = rgb_loss(pred["rgb"])
         if len(self.models) > 1:
-            loss = loss + (pred["rgb_coarse"] - gt).square().mean()
+            loss = loss + rgb_loss(pred["rgb_coarse"])
         self.opt.zero_grad(set_to_none=True)
         loss.backward()
         self.opt.step()
@@ -185,6 +213,8 @@ def run(a, rec, p):
     D = Data(a)
     ck = P(rec["checkpoint"])
     ck.mkdir(exist_ok=True, parents=True)
+    if getattr(a, "random_bg", False) or hasattr(a, "row_bias"):
+        D.trace = ck / "frame_loads.jsonl"
     if a.method == "graph":
         from graph import Graph
 
@@ -248,13 +278,17 @@ def run(a, rec, p):
                     j = D.ids["val"][0]
                     y = M.render(D.C[j])[0]
                     history[-1]["val_psnr"] = float(
-                        -10 * t.log10((y - D.image(j)[0]).square().mean())
+                        -10 * t.log10((y - D.image(j, "val")[0]).square().mean())
                     )
                     Image.fromarray(
                         (y.cpu().numpy() * 255).round().astype("uint8")
                     ).save(ck / f"val{k}.png")
             state = M.state()
-            t.save(state[0], ck / f"{k}.pt")
+            save_weights = stop or k == a.steps or not (
+                getattr(a, "random_bg", False) or hasattr(a, "row_bias")
+            )
+            if save_weights:
+                t.save(state[0], ck / f"{k}.pt")
             t.save(
                 dict(
                     k=k,
@@ -275,7 +309,7 @@ def run(a, rec, p):
                 history=history,
                 peak_mb=max(x["gpu_mb"] for x in history),
                 parameters=sum(v.numel() for v in M.params() if v.requires_grad),
-                model_bytes=(ck / f"{k}.pt").stat().st_size,
+                model_bytes=(ck / f"{k}.pt").stat().st_size if save_weights else None,
                 checkpoint_bytes=last.stat().st_size,
             )
             write(p, rec)
@@ -310,6 +344,11 @@ if __name__ == "__main__":
         ],
     )
     pa.add_argument("split")
+    pa.add_argument("--random-bg", action="store_true")
+    pa.add_argument(
+        "--row-bias", type=float, default=0.0,
+        help="Vertical RGB weighting on restricted splits. Try 0.5 or -0.5 for the reverse control.",
+    )
     for key, val in [
         ("width", 128),
         ("steps", 3000),
@@ -320,6 +359,7 @@ if __name__ == "__main__":
     ]:
         pa.add_argument("--" + key, type=int, default=val)
     a = pa.parse_args()
+    elevation_loss.validate(a, pa)
     repo = dict(
         ku="k-planes",
         tu="Tri-MipRF",
@@ -336,7 +376,9 @@ if __name__ == "__main__":
     id = f"{a.split}-{a.method}-{a.width}-{a.steps}-{a.seed}-{a.batch}"
     if a.budget:
         id += f"-{a.budget}s"
-    p = P("results/metrics", id + ".json")
+    id, metrics_dir = background.configure(a, id)
+    id, metrics_dir = elevation_loss.output(a, id, metrics_dir)
+    p = metrics_dir / (id + ".json")
     rec = json.loads(p.read_text()) if p.exists() else {}
     if rec.get("status") == "done":
         sys.exit()

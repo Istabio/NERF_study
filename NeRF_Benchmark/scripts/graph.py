@@ -2,6 +2,8 @@
 
 import sys
 import argparse
+import background
+import elevation_loss
 import math
 import torch as t
 from types import SimpleNamespace as NS
@@ -25,6 +27,7 @@ class Graph:
         self.D = D
         self.a = a
         self.s = 10 if D.real else 1
+        D.log_frames("init", D.ids["train"])
         self.extent = (
             float((D.C[D.ids["train"], :3, 3] - D.mid).norm(dim=1).max()) * self.s * 1.1
         )
@@ -88,9 +91,19 @@ class Graph:
         g.update_learning_rate(k)
         if k % 1000 == 0:
             g.oneupSHdegree()
-        y = render(self.camera(self.D.C[i]), g, self.pipe, self.bg)
-        ref = self.D.image(i)[0].permute(2, 0, 1)
-        loss = 0.8 * (y["render"] - ref).abs().mean() + 0.2 * (
+        ref, mask = self.D.image(i, "train")
+        bg = self.bg
+        if getattr(self.a, "random_bg", False):
+            bg = ref.new_tensor(background.color(self.a.seed, k))
+            ref = background.compose(ref, mask, bg)
+        y = render(self.camera(self.D.C[i]), g, self.pipe, bg)
+        ref = ref.permute(2, 0, 1)
+        residual = (y["render"] - ref).abs()
+        if hasattr(self.a, "row_bias"):
+            rows = t.arange(self.D.h, device=ref.device)
+            weights = elevation_loss.training_weights(self.a, rows, self.D.h)
+            residual = residual * weights[None, :, None]
+        loss = 0.8 * residual.mean() + 0.2 * (
             1 - ssim(y["render"], ref)
         )
         loss.backward()

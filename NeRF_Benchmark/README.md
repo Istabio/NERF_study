@@ -1,5 +1,17 @@
 # AI206 · Reconstructing unfamiliar views
 
+Start with the [six-phase research guide](RESEARCH.md) or [browse the phase folders](research/). The local animated talk (`experiments/presentation/Present.html`) and PDF (`experiments/presentation/AI206.pdf`) are generated from saved experiments. The instructions below cover the initial benchmark.
+
+## Research extensions
+
+- [Extended comparisons and animation workflow](SHOWCASE.md)
+- [Native Instant-NGP and Gaussian splatting experiments](NATIVE_EXPERIMENTS.md)
+- [Renderer differences and study limitations](experiments/native_port/README.md)
+- [Signed color correction](experiments/signed_color/README.md)
+- [Selected aggregate measurements](docs/measurements/)
+
+The tables are snapshots of local experiments. Reproduction requires the external repositories, compiled dependencies and processed datasets. Generated galleries, captures and weights stay local. Paths in backticks refer to local artifacts.
+
 Work from this directory on Windows. No cloud jobs or remote writes. The original checkout and captures stay separate. Read [methods](docs/methods.md) before comparing scores. Start with the [comparison](results/COMPARISON.md), [research findings](docs/findings.md) and [experiment log](EXPERIMENT_LOG.md). Review the [pilot table](results/summary.csv), [common-view comparison](results/matched.csv) and [selected figures](results/figures). Running the benchmark locally generates `PROGRESS.md`, orbit videos and detailed metrics. Full precision records live under results/metrics, one JSON per run, including the exact command, status, split, seed, source revision, timings, checkpoint path, training trace and test image IDs. A failed or running record is not a result.
 
 ## Restore the environment
@@ -85,3 +97,35 @@ Reissue the recorded command to resume the latest atomic checkpoint. Completed r
 For example, run an individual 3k Graphdeco job with `& $py scripts/run.py graph newcap`. The configuration is encoded in the arguments of scripts/run.py. The full JSON under results/metrics is authoritative. Each folder under results/images uses the original frame index in processed metadata. The figure comparison uses the same first test image across models with the central half enlarged. Error colors map mean absolute RGB error from 0 to 0.5. Depth colors map Z from 2 to 6 on Blender and 0.16 to 0.40 m on real data, opacity from 0 to 1. Cross-view scores use nearest camera centers and a 5% relative Z gate. Report correspondence coverage alongside mean RGB discrepancy. Virtual paths contain no PSNR, SSIM or LPIPS.
 
 [Project structure and main functions](docs/structure.md)
+
+## Optional per-batch background experiment
+
+Use `--random-bg` to draw one uniform RGB triplet per optimizer update. The seed
+and step determine the color, so resuming preserves the sequence without changing
+ray sampling. Both NeRF passes share the same color. A 3DGS batch is one image.
+Training uses the soft mask to remove the existing white contribution and add
+the sampled color. This assumes white-composited input RGB. Native pyngp uses
+straight RGBA training PNGs and handles compositing internally in its own color
+pipeline. Its per-ray randomization stays disabled. Validation and tests stay white.
+
+From the benchmark directory, choose an individual job or replay existing fits.
+These examples are alternatives. The last training command can take substantial
+time and disk space.
+
+```powershell
+$py = "environments/core/Scripts/python.exe"
+& $py scripts/run.py graph lego --steps 100 --random-bg
+& $py scripts/nv.py lego 100 --random-bg
+& $py scripts/random_bg.py --split lego --method graph hash nv
+& $py scripts/random_bg.py --group all
+```
+
+The queue needs the local white-run JSON files in `results/metrics/`. It defaults
+to completed 3,000-step pilots. Use `--group long` or `--group time` for the
+other schedules. Single jobs work without prior white-run records. Use
+`--report-only` with the same selection to compare existing runs without training.
+Checkpoints and image directories use a `-randbg` suffix. Records and paired
+CSVs live under `experiments/random_bg/`. Deltas are random minus white.
+Look for positive IoU changes and negative background leakage changes while
+checking foreground PSNR and LPIPS. Mask errors and white-edge quantization
+can affect the result. This is a proposed ablation with no measured outcome yet.

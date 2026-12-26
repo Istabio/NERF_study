@@ -4,6 +4,8 @@ if __name__ == "__main__":
     gpu_slot = acquire()
 """Native pyngp adapter. The training manifest contains training frames only."""
 import sys
+import argparse
+import background
 import subprocess
 import traceback
 import json
@@ -34,9 +36,13 @@ class Native:
         for i in D.ids["train"]:
             f = ck / f"{i}.png"
             if not f.exists():
-                Image.fromarray(
-                    (D.image(i)[0].cpu().numpy() * 255).round().astype("uint8")
-                ).save(f)
+                rgb, mask = D.image(i, "train")
+                if getattr(a, "random_bg", False):
+                    # pyngp loads straight sRGB + alpha and composites internally.
+                    alpha = mask.unsqueeze(-1)
+                    straight = background.foreground(rgb, alpha) / alpha.clamp_min(1/255)
+                    rgb = t.cat([straight, alpha], dim=-1)
+                Image.fromarray((rgb.cpu().numpy() * 255).round().astype("uint8")).save(f)
             frames.append(
                 dict(file_path=f.name, transform_matrix=self.pose(D.C[i]).tolist())
             )
@@ -59,6 +65,7 @@ class Native:
         b = self.b = ngp.Testbed(ngp.TestbedMode.Nerf)
         b.load_training_data(str(tf.resolve()))
         assert b.nerf.training.n_images_for_training == len(frames)
+        D.log_frames("native_manifest", D.ids["train"])
         b.reload_network_from_file(str(root / "configs/nerf/base.json"))
         b.nerf.training.random_bg_color = False
         b.background_color = [1.0, 1.0, 1.0, 1.0]
@@ -106,6 +113,8 @@ def fit(a, r, p):
     D = Data(a)
     ck = P(r["checkpoint"])
     ck.mkdir(exist_ok=True, parents=True)
+    if getattr(a, "random_bg", False):
+        D.trace = ck / "frame_loads.jsonl"
     M = Native(a, D, ck)
     b = M.b
     f = ck / "resume.ingp"
@@ -118,8 +127,14 @@ def fit(a, r, p):
     start = sync()
     while b.training_step < a.steps and (not a.budget or elapsed < a.budget):
         old = b.training_step
+        if getattr(a, "random_bg", False):
+            # The native random_bg_color switch draws per ray, not per batch.
+            b.nerf.training.random_bg_color = False
+            b.background_color = [*background.color(a.seed, old + 1), 1.0]
         b.train(a.batch)
         k = b.training_step
+        if getattr(a, "random_bg", False) and k != old + 1:
+            raise RuntimeError("Expected exactly one optimizer update per background")
         assert k > old and math.isfinite(b.loss)
         stop = a.budget and elapsed + sync() - start >= a.budget
         if stop or k % 50 == 0 or k == 1:
@@ -143,7 +158,7 @@ def fit(a, r, p):
                 i = D.ids["val"][0]
                 rgb = M.render(D.C[i])[0]
                 hist[-1]["val_psnr"] = float(
-                    -10 * t.log10((rgb - D.image(i)[0]).square().mean())
+                    -10 * t.log10((rgb - D.image(i, "val")[0]).square().mean())
                 )
                 Image.fromarray((rgb.cpu().numpy() * 255).round().astype("uint8")).save(
                     ck / f"val{k}.png"
@@ -174,21 +189,27 @@ def fit(a, r, p):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("split")
+    parser.add_argument("steps", type=int)
+    parser.add_argument("--budget", type=int, default=0)
+    parser.add_argument("--random-bg", action="store_true")
+    opts = parser.parse_args()
     a = SimpleNamespace(
         method="nv",
-        split=sys.argv[1],
-        steps=int(sys.argv[2]),
+        split=opts.split,
+        steps=opts.steps,
         batch=65536,
         seed=1337,
         width=128,
-        budget=int(sys.argv[4])
-        if len(sys.argv) == 5 and sys.argv[3] == "--budget"
-        else 0,
+        budget=opts.budget,
+        random_bg=opts.random_bg,
     )
     id = f"{a.split}-nv-128-{a.steps}-1337-65536"
     if a.budget:
         id += f"-{a.budget}s"
-    p = P("results/metrics", id + ".json")
+    id, metrics_dir = background.configure(a, id)
+    p = metrics_dir / (id + ".json")
     r = json.loads(p.read_text()) if p.exists() else {}
     if r.get("status") == "done":
         sys.exit()

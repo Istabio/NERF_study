@@ -29,7 +29,7 @@ def evaluate(D, M, rec):
     for _ in range(3):
         M.render(D.C[D.ids["test"][0]])
     for i in D.ids["test"]:
-        gt, mask = D.image(i)
+        gt, mask = D.image(i, "test")
         C = D.C[i]
         start = sync()
         rgb, acc, z = M.render(C)

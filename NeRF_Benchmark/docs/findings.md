@@ -4,7 +4,26 @@ This is exploratory evidence at 128 pixels wide, single seed, reduced settings. 
 
 ## 1. Does a good white-background rendering imply correct geometry?
 
-See the [silhouette and leakage measurements](../results/summary.csv).
+### Full-image PSNR and silhouette IoU give different rankings
+
+**Graphdeco 3DGS had the highest full-image PSNR on all five standard scenes and the lowest silhouette IoU on four.** Materials was the exception. Its 3DGS IoU reached 0.940, close to the best score of 0.970. On Chair, the same two implementations scored 0.268 and 0.947. The size of the gap varied substantially by scene.
+
+The table reports mean held-out silhouette IoU for the 3,000-update pilots at 128 pixels wide on white backgrounds. IoU measures overlap between the predicted foreground (opacity above 0.5) and the reference mask, divided by their union. Higher is better. Bold marks the best result among the primary implementations shown.
+
+| Method | Lego | Chair | Materials | Pos3b | Newcap |
+|---|---:|---:|---:|---:|---:|
+| Classical NeRF | — | 0.795 | 0.944 | — | 0.808 |
+| PyTorch Instant-NGP | 0.906 | 0.693 | 0.930 | — | 0.731 |
+| Graphdeco 3DGS | 0.381 | 0.268 | 0.940 | 0.309 | 0.508 |
+| Official Instant-NGP | 0.429 | **0.947** | **0.970** | **0.955** | 0.714 |
+| K-Planes† | 0.735 | 0.788 | 0.956 | 0.859 | 0.665 |
+| Tri-MipRF† | **0.924** | 0.911 | 0.960 | 0.835 | 0.776 |
+| NeuRBF† | 0.770 | 0.871 | 0.963 | 0.939 | 0.608 |
+| Rip-NeRF† | 0.909 | 0.913 | 0.967 | 0.938 | **0.923** |
+
+† Upstream field with adapted training. A dash means the local pilot was omitted. Graphdeco uses the upstream model and rasterizer with a custom training loop. See the [protocol](methods.md) and [silhouette and leakage measurements](../results/summary.csv).
+
+**Reporting implication.** Report foreground PSNR, silhouette IoU and background opacity alongside full-image PSNR. IoU measures projected outlines. These single-seed runs cannot establish surface accuracy or explain why the gap varies by scene.
 
 On the 200 Lego views, Graphdeco's model resolves the studs and front grille better than the short BJX hash fit. LPIPS is 0.050 vs 0.251. Yet mean opacity outside the target is 0.670 vs 0.051 and silhouette IoU is 0.381 vs 0.906. On 40 real mixed-elevation views, Graphdeco reaches 32.58 dB and LPIPS 0.015 while predicting 0.402 mean opacity on background. The hair and checkerboard look sharp but white splats extend beyond the board. Examine [Lego](../results/figures/lego-comparison.png) and the newcap rows in the [results table](../results/COMPARISON.md).
 
